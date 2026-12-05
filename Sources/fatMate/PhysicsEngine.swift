@@ -2,6 +2,7 @@ import AppKit
 
 enum BehaviorMode: String, CaseIterable {
     case autonomous = "autonomous"
+    case playful = "playful"
     case followCursor = "followCursor"
     case sit = "sit"
     case sleep = "sleep"
@@ -9,6 +10,7 @@ enum BehaviorMode: String, CaseIterable {
     var label: String {
         switch self {
         case .autonomous: return "じゆう（自律）"
+        case .playful: return "わんぱく（あそぶ）"
         case .followCursor: return "カーソルおいかけ"
         case .sit: return "おすわり"
         case .sleep: return "おやすみ"
@@ -20,8 +22,17 @@ final class PhysicsEngine {
     let windowController: CharacterWindowController
     let perchMonitor: WindowPerchMonitor
     private let highlightController = PerchHighlightController()
+    private let playfulDirector = PlayfulDirector()
 
-    var mode: BehaviorMode = .autonomous
+    var mode: BehaviorMode = .autonomous {
+        didSet {
+            if mode == .playful {
+                playfulDirector.startImmediately()
+            } else {
+                playfulDirector.reset()
+            }
+        }
+    }
     var enableWindowPerch: Bool = true {
         didSet {
             if !enableWindowPerch && perchedWindowNumber != nil {
@@ -117,6 +128,7 @@ final class PhysicsEngine {
     // MARK: - ユーザー操作
 
     func beginDrag(at screenPoint: NSPoint) {
+        playfulDirector.reset()
         isDragging = true
         isGrounded = false
         perchedWindowNumber = nil
@@ -196,6 +208,31 @@ final class PhysicsEngine {
             updateEyes(mouse: mouse)
             syncVisuals(shy: false)
             return
+        }
+
+        // 0. わんぱくモードの遊びディレクター更新
+        if mode == .playful {
+            playfulDirector.tick(
+                dt: dt,
+                screen: screen,
+                belowWindowNumber: windowController.panel.windowNumber,
+                position: &position,
+                velocity: &velocity,
+                isGrounded: &isGrounded,
+                facingRight: &facingRight,
+                motion: &motion,
+                windowController: windowController
+            )
+            if playfulDirector.isControllingCharacter {
+                perchedWindowNumber = nil
+                walkTargetX = nil
+                windowController.setPosition(bottomCenter: position)
+                windowController.updateMousePassthrough(mouseScreenPoint: mouse, forceInteractive: false)
+                onPositionUpdate?(position)
+                let shy = updateEyes(mouse: mouse)
+                syncVisuals(shy: shy)
+                return
+            }
         }
 
         // 1. 乗っているウィンドウの追従確認
@@ -328,7 +365,7 @@ final class PhysicsEngine {
                 motion = perchedWindowNumber != nil ? "sit" : "stand"
             }
 
-        case .autonomous:
+        case .autonomous, .playful:
             // Claude Code がエラー・承認待ちのときは落ち着いてその場で呼ぶ
             if externalState == "error" || externalState == "waiting" || externalState == "question" {
                 walkTargetX = nil

@@ -353,6 +353,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         savePreferences()
         switch mode {
         case .autonomous: windowController.showBubble("自由にうろうろするね！", durationMs: 1800)
+        case .playful: windowController.showBubble("いっぱいあそぶよー！✨", durationMs: 2000)
         case .followCursor: windowController.showBubble("ついてくよ〜！", durationMs: 1800)
         case .sit: windowController.showBubble("ここで見守ってるね", durationMs: 1800)
         case .sleep: windowController.showBubble("おやすみ…", durationMs: 1800)
