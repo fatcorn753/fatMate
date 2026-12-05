@@ -19,6 +19,7 @@ enum BehaviorMode: String, CaseIterable {
 final class PhysicsEngine {
     let windowController: CharacterWindowController
     let perchMonitor: WindowPerchMonitor
+    private let highlightController = PerchHighlightController()
 
     var mode: BehaviorMode = .autonomous
     var enableWindowPerch: Bool = true {
@@ -33,6 +34,10 @@ final class PhysicsEngine {
     // 外部モニタから渡される論理状態（例: working/idle/waiting/error/done + activity）
     var externalState: String = "relax"
     var externalActivity: String = "think"
+    var onPositionUpdate: ((NSPoint) -> Void)?
+    var pokeLinesProvider: (() -> [String])?
+
+    var currentBottomCenter: NSPoint { position }
 
     private var timer: Timer?
     private var position: NSPoint = NSPoint(x: 420, y: 120) // bottomCenter
@@ -143,18 +148,26 @@ final class PhysicsEngine {
             facingRight = dx > 0
         }
         windowController.setPosition(bottomCenter: position)
+
+        // 着地可能なウィンドウ上端を白いラインでハイライト
+        if enableWindowPerch, let candidate = perchMonitor.nearestSurfaceBelow(x: position.x, y: position.y) {
+            highlightController.show(surface: candidate)
+        } else {
+            highlightController.hide()
+        }
     }
 
     func endDrag(at screenPoint: NSPoint) {
         guard isDragging else { return }
         isDragging = false
+        highlightController.hide()
         velocity = CGVector(dx: dragVelocity.dx * 0.55, dy: dragVelocity.dy * 0.45)
         motion = "fall"
         scheduleNextDecision(delay: 1.8)
     }
 
     func handlePoke() {
-        let lines = ["わっ！", "なになに？", "くすぐったい〜", "いっしょにがんばろ！", "ぷにっ"]
+        let lines = pokeLinesProvider?() ?? ["わっ！", "なになに？", "くすぐったい〜", "いっしょにがんばろ！", "ぷにっ"]
         let msg = lines.randomElement() ?? "わっ！"
         windowController.triggerFx("poke", durationMs: 460)
         windowController.showBubble(msg, tone: "normal", durationMs: 2000)
@@ -179,6 +192,7 @@ final class PhysicsEngine {
         let halfW: CGFloat = max(36, windowController.characterSize * 0.4)
 
         if isDragging {
+            windowController.updateMousePassthrough(mouseScreenPoint: mouse, forceInteractive: true)
             updateEyes(mouse: mouse)
             syncVisuals(shy: false)
             return
@@ -270,6 +284,8 @@ final class PhysicsEngine {
         }
 
         windowController.setPosition(bottomCenter: position)
+        windowController.updateMousePassthrough(mouseScreenPoint: mouse, forceInteractive: false)
+        onPositionUpdate?(position)
         let shy = updateEyes(mouse: mouse)
         syncVisuals(shy: shy)
     }
@@ -349,7 +365,27 @@ final class PhysicsEngine {
         }
 
         let roll = Double.random(in: 0..<1)
-        if roll < 0.45 && (maxX - minX) > 90 {
+        let jumpChance = (perchedWindowNumber == nil) ? 0.32 : 0.14
+        if roll < jumpChance && enableWindowPerch,
+           let jump = perchMonitor.jumpCandidate(from: position.x, y: position.y, excludeWindow: perchedWindowNumber) {
+            // 近くのウィンドウ上端へ放物線ジャンプで飛び乗る（画面上端に収まるよう調整）
+            let g = abs(gravity)
+            let screenTop = currentScreen().visibleFrame.maxY - 20
+            let clearance = max(24, min(52, screenTop - jump.surface.topY))
+            let rise = max(60, (jump.surface.topY + clearance) - position.y)
+            let vy = sqrt(2 * g * rise)
+            let tUp = vy / g
+            let tDown = sqrt(2 * clearance / g)
+            let totalT = max(0.25, tUp + tDown)
+            let vx = max(-520, min(520, (jump.targetX - position.x) / totalT))
+
+            perchedWindowNumber = nil
+            isGrounded = false
+            facingRight = vx >= 0
+            velocity = CGVector(dx: vx, dy: vy)
+            motion = "fall"
+            scheduleNextDecision(delay: Double.random(in: 4.5...9.0))
+        } else if roll < 0.60 && (maxX - minX) > 90 {
             // ランダムな場所へトコトコ散歩
             let delta = CGFloat.random(in: -220...220)
             let candidate = max(minX, min(maxX, position.x + delta))
@@ -359,7 +395,7 @@ final class PhysicsEngine {
             } else {
                 scheduleNextDecision(delay: Double.random(in: 2.5...5.0))
             }
-        } else if roll < 0.65 && (maxX - minX) > 90 {
+        } else if roll < 0.70 && (maxX - minX) > 90 {
             // たまにカーソルの方へちょっと歩み寄る
             let clamped = max(minX, min(maxX, mouse.x + CGFloat.random(in: -70...70)))
             if abs(clamped - position.x) > 45 {
@@ -368,7 +404,7 @@ final class PhysicsEngine {
             } else {
                 scheduleNextDecision(delay: Double.random(in: 3.0...6.0))
             }
-        } else if roll < 0.74 && perchedWindowNumber != nil {
+        } else if roll < 0.80 && perchedWindowNumber != nil {
             // たまにウィンドウの上からぴょんと飛び降りる
             perchedWindowNumber = nil
             isGrounded = false

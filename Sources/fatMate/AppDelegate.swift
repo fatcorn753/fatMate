@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let windowController = CharacterWindowController()
@@ -7,6 +8,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let activityMonitor = ActivityMonitor()
     private let inputMonitor = InputMonitor()
     private let claudeMonitor = ClaudeCodeMonitor()
+    private let musicMonitor = MusicMonitor()
+    private let subagentManager = SubagentMateManager()
 
     private var statusItem: NSStatusItem?
 
@@ -14,8 +17,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var enableAppSync = true
     private var enableTypingSync = true
     private var enableClaudeSync = true
+    private var enableMusicSync = true
     private var accent = "koke"
-    private var lastAppName = ""
     private var lastClaudeState = ""
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -25,11 +28,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupMonitors()
 
         windowController.setAccent(accent)
+        subagentManager.setAccent(accent)
         windowController.show()
         physics.start()
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-            self?.windowController.showBubble("やっほー！いっしょに作業しよ", tone: "normal", durationMs: 2800)
+            guard let self else { return }
+            self.windowController.showBubble(self.greetingForCurrentHour(), tone: "normal", durationMs: 2800)
         }
     }
 
@@ -38,6 +43,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         activityMonitor.stop()
         inputMonitor.stop()
         claudeMonitor.stop()
+        musicMonitor.stop()
+        subagentManager.removeAll()
     }
 
     // MARK: - 初期化
@@ -51,6 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if d.object(forKey: "enableWindowPerch") != nil { physics.enableWindowPerch = d.bool(forKey: "enableWindowPerch") }
         if d.object(forKey: "enableTypingSync") != nil { enableTypingSync = d.bool(forKey: "enableTypingSync") }
         if d.object(forKey: "enableClaudeSync") != nil { enableClaudeSync = d.bool(forKey: "enableClaudeSync") }
+        if d.object(forKey: "enableMusicSync") != nil { enableMusicSync = d.bool(forKey: "enableMusicSync") }
         if let savedAccent = d.string(forKey: "accent") { accent = savedAccent }
         let savedSize = d.double(forKey: "characterSize")
         if savedSize >= 70 && savedSize <= 180 {
@@ -65,6 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         d.set(physics.enableWindowPerch, forKey: "enableWindowPerch")
         d.set(enableTypingSync, forKey: "enableTypingSync")
         d.set(enableClaudeSync, forKey: "enableClaudeSync")
+        d.set(enableMusicSync, forKey: "enableMusicSync")
         d.set(accent, forKey: "accent")
         d.set(Double(windowController.characterSize), forKey: "characterSize")
     }
@@ -81,11 +90,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let menu = self.buildMenu()
             NSMenu.popUpContextMenu(menu, with: event, for: view)
         }
+
+        physics.onPositionUpdate = { [weak self] pos in
+            self?.subagentManager.updateParentPosition(pos)
+        }
+        physics.pokeLinesProvider = { [weak self] in
+            self?.pokeLinesForCurrentHour() ?? ["わっ！", "ぷにっ"]
+        }
     }
 
     private func setupMonitors() {
         activityMonitor.onChange = { [weak self] snap in
-            self?.refreshLogicalState(announceApp: true, appSnap: snap)
+            self?.refreshLogicalState(appSnap: snap)
         }
         activityMonitor.start()
 
@@ -98,13 +114,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         claudeMonitor.onChange = { [weak self] snap in
+            self?.subagentManager.sync(subagents: snap.subagents, enabled: self?.enableClaudeSync ?? false)
             self?.refreshLogicalState(announceClaude: true, claudeSnap: snap)
         }
         claudeMonitor.start()
+
+        musicMonitor.onChange = { [weak self] _ in
+            self?.refreshLogicalState()
+        }
+        musicMonitor.start()
     }
 
     private func refreshLogicalState(
-        announceApp: Bool = false,
         appSnap: UserActivitySnapshot? = nil,
         announceClaude: Bool = false,
         claudeSnap: ClaudeCodeSnapshot? = nil
@@ -135,18 +156,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         lastClaudeState = ""
 
-        // 2. アクティブアプリ連動
+        // 2. アクティブアプリ連動（居眠り・作業中）
         if enableAppSync {
-            physics.externalState = aSnap.state
-            physics.externalActivity = aSnap.activity
-            if announceApp && aSnap.appName != lastAppName && !aSnap.appName.isEmpty && aSnap.state == "working" {
-                lastAppName = aSnap.appName
-                // 静かに小物だけ切り替える（うざくなりすぎないよう吹き出しは控えめに）
+            if aSnap.state == "idle" {
+                // 音楽再生中なら居眠りせずリズムに乗る
+                if enableMusicSync && musicMonitor.isPlaying {
+                    physics.externalState = "working"
+                    physics.externalActivity = "music"
+                } else {
+                    physics.externalState = "idle"
+                    physics.externalActivity = "think"
+                }
+                return
             }
+            if aSnap.state == "working" {
+                physics.externalState = aSnap.state
+                physics.externalActivity = aSnap.activity
+                return
+            }
+        }
+
+        // 3. リラックス中に音楽再生中なら音符を出してノリノリ
+        if enableMusicSync && musicMonitor.isPlaying {
+            physics.externalState = "working"
+            physics.externalActivity = "music"
         } else {
             physics.externalState = "relax"
             physics.externalActivity = "think"
         }
+    }
+
+    // MARK: - 時間帯リアクション
+
+    private func greetingForCurrentHour() -> String {
+        let hour = Calendar.current.component(.hour, from: Date())
+        switch hour {
+        case 5..<11: return "おはよ〜！今日もがんばろ"
+        case 11..<17: return "やっほー！いっしょに作業しよ"
+        case 17..<21: return "おつかれさま〜！"
+        default: return "こんばんは！無理しすぎないでね"
+        }
+    }
+
+    private func pokeLinesForCurrentHour() -> [String] {
+        let hour = Calendar.current.component(.hour, from: Date())
+        var base = ["わっ！", "なになに？", "くすぐったい〜", "ぷにっ"]
+        switch hour {
+        case 5..<11:
+            base.append(contentsOf: ["いい朝だね〜", "コーヒー飲む？"])
+        case 11..<17:
+            base.append(contentsOf: ["いっしょにがんばろ！", "ひと休みする？"])
+        case 17..<21:
+            base.append(contentsOf: ["今日もえらい！", "おつかれさま〜"])
+        default:
+            base.append(contentsOf: ["もう遅いよ〜", "ねむいかも…", "ほどほどにね！"])
+        }
+        return base
     }
 
     // MARK: - メニューバー & コンテキストメニュー
@@ -204,6 +269,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         perchItem.state = physics.enableWindowPerch ? .on : .off
         menu.addItem(perchItem)
 
+        let musicTitle = musicMonitor.isPlaying ? "音楽再生連動（♪ 再生中）" : "音楽再生連動"
+        let musicItem = NSMenuItem(title: musicTitle, action: #selector(toggleMusicSync), keyEquivalent: "")
+        musicItem.target = self
+        musicItem.state = enableMusicSync ? .on : .off
+        menu.addItem(musicItem)
+
         let typingTitle = inputMonitor.isAccessibilityGranted
             ? "タイピング連動"
             : "タイピング連動（権限が必要）"
@@ -218,9 +289,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(permItem)
         }
 
-        let claudeTitle = claudeMonitor.current.sessionCount > 0
-            ? "Claude Code 連動（\(claudeMonitor.current.sessionCount)件起動中）"
-            : "Claude Code 連動"
+        let subCount = claudeMonitor.current.subagents.count
+        let claudeTitle: String
+        if claudeMonitor.current.sessionCount > 0 {
+            let subPart = subCount > 0 ? "・子\(subCount)体" : ""
+            claudeTitle = "Claude Code 連動（\(claudeMonitor.current.sessionCount)件\(subPart)）"
+        } else {
+            claudeTitle = "Claude Code 連動"
+        }
         let claudeItem = NSMenuItem(title: claudeTitle, action: #selector(toggleClaudeSync), keyEquivalent: "")
         claudeItem.target = self
         claudeItem.state = enableClaudeSync ? .on : .off
@@ -254,6 +330,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(themeRoot)
 
         menu.addItem(.separator())
+
+        let loginItem = NSMenuItem(title: "ログイン時に起動", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+        loginItem.target = self
+        loginItem.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
+        menu.addItem(loginItem)
 
         let centerItem = NSMenuItem(title: "画面中央に呼び戻す", action: #selector(resetPosition), keyEquivalent: "")
         centerItem.target = self
@@ -289,6 +370,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         savePreferences()
     }
 
+    @objc private func toggleMusicSync() {
+        enableMusicSync.toggle()
+        savePreferences()
+        refreshLogicalState()
+    }
+
     @objc private func toggleTypingSync() {
         if !inputMonitor.isAccessibilityGranted {
             inputMonitor.requestAccessibilityPrompt()
@@ -311,7 +398,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func toggleClaudeSync() {
         enableClaudeSync.toggle()
         savePreferences()
+        subagentManager.sync(subagents: claudeMonitor.current.subagents, enabled: enableClaudeSync)
         refreshLogicalState()
+    }
+
+    @objc private func toggleLaunchAtLogin() {
+        do {
+            if SMAppService.mainApp.status == .enabled {
+                try SMAppService.mainApp.unregister()
+                windowController.showBubble("自動起動をオフにしたよ", durationMs: 1800)
+            } else {
+                try SMAppService.mainApp.register()
+                windowController.showBubble("ログイン時に起きるね！", durationMs: 2000)
+            }
+        } catch {
+            windowController.showBubble("設定できなかったよ…", tone: "warning", durationMs: 2200)
+        }
     }
 
     @objc private func selectSize(_ sender: NSMenuItem) {
@@ -324,6 +426,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let id = sender.representedObject as? String else { return }
         accent = id
         windowController.setAccent(id)
+        subagentManager.setAccent(id)
         savePreferences()
     }
 

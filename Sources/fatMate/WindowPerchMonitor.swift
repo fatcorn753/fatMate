@@ -7,6 +7,7 @@ struct PerchSurface {
     let minX: CGFloat
     let maxX: CGFloat
     let topY: CGFloat // AppKit 座標系（左下原点）でのウィンドウ上端 Y
+    let rect: CGRect  // AppKit 座標系でのウィンドウ矩形（重なり判定用）
 }
 
 final class WindowPerchMonitor {
@@ -60,12 +61,20 @@ final class WindowPerchMonitor {
                 continue
             }
 
+            let appKitRect = CGRect(
+                x: cgRect.origin.x,
+                y: primaryHeight - (cgRect.origin.y + cgRect.height),
+                width: cgRect.width,
+                height: cgRect.height
+            )
+
             result.append(PerchSurface(
                 windowNumber: windowNumber,
                 ownerName: owner,
                 minX: minX,
                 maxX: maxX,
-                topY: topY
+                topY: topY,
+                rect: appKitRect
             ))
         }
 
@@ -77,16 +86,61 @@ final class WindowPerchMonitor {
         surfaces().first(where: { $0.windowNumber == windowNumber })
     }
 
-    /// 落下中に通過したウィンドウ上端があれば返す（手前のウィンドウ優先）
+    /// 落下中に通過したウィンドウ上端があれば返す（手前のウィンドウに隠れていないもののみ）
     func landingSurface(x: CGFloat, prevY: CGFloat, nextY: CGFloat) -> PerchSurface? {
-        for s in surfaces() {
+        let list = surfaces()
+        for (idx, s) in list.enumerated() {
             if x >= s.minX && x <= s.maxX {
                 if prevY >= s.topY - 6 && nextY <= s.topY + 4 {
-                    return s
+                    if !isOccluded(x: x, y: s.topY - 2, byFrontSurfaces: list[..<idx]) {
+                        return s
+                    }
                 }
             }
         }
         return nil
+    }
+
+    /// ドラッグ中に真下にある着地候補ウィンドウ（最も近く、隠れていないもの）を返す
+    func nearestSurfaceBelow(x: CGFloat, y: CGFloat) -> PerchSurface? {
+        let list = surfaces()
+        var best: PerchSurface?
+        for (idx, s) in list.enumerated() {
+            guard x >= s.minX && x <= s.maxX else { continue }
+            guard s.topY <= y + 18 else { continue }
+            if isOccluded(x: x, y: s.topY - 2, byFrontSurfaces: list[..<idx]) { continue }
+            if best == nil || s.topY > best!.topY {
+                best = s
+            }
+        }
+        return best
+    }
+
+    /// 自律ジャンプで飛び乗れる近くのウィンドウ上端候補を返す
+    func jumpCandidate(from x: CGFloat, y: CGFloat, excludeWindow: Int?) -> (surface: PerchSurface, targetX: CGFloat)? {
+        let list = surfaces()
+        var candidates: [(PerchSurface, CGFloat)] = []
+        for (idx, s) in list.enumerated() {
+            if let ex = excludeWindow, s.windowNumber == ex { continue }
+            let dy = s.topY - y
+            guard dy >= 50 && dy <= 920 else { continue }
+            let clampedX = max(s.minX + 18, min(s.maxX - 18, x + CGFloat.random(in: -140...140)))
+            let dx = abs(clampedX - x)
+            guard dx <= 560 else { continue }
+            if isOccluded(x: clampedX, y: s.topY - 2, byFrontSurfaces: list[..<idx]) { continue }
+            candidates.append((s, clampedX))
+        }
+        return candidates.randomElement()
+    }
+
+    private func isOccluded(x: CGFloat, y: CGFloat, byFrontSurfaces front: ArraySlice<PerchSurface>) -> Bool {
+        let pt = CGPoint(x: x, y: y)
+        for f in front {
+            if f.rect.contains(pt) {
+                return true
+            }
+        }
+        return false
     }
 
     private func screenContaining(x: CGFloat, y: CGFloat) -> NSScreen? {

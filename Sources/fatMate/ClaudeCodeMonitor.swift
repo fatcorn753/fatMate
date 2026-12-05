@@ -1,18 +1,25 @@
 import Foundation
 
+struct SubagentSnapshot: Equatable {
+    let id: String
+    let state: String       // working | error | waiting
+    let activity: String    // code | read | terminal | web | think
+}
+
 struct ClaudeCodeSnapshot: Equatable {
     let active: Bool
     let state: String       // error | waiting | question | working | done | idle
     let activity: String    // code | read | terminal | web | delegate | think
     let summary: String
     let sessionCount: Int
+    let subagents: [SubagentSnapshot]
 }
 
 final class ClaudeCodeMonitor {
     var onChange: ((ClaudeCodeSnapshot) -> Void)?
 
     private var timer: Timer?
-    private(set) var current = ClaudeCodeSnapshot(active: false, state: "idle", activity: "think", summary: "", sessionCount: 0)
+    private(set) var current = ClaudeCodeSnapshot(active: false, state: "idle", activity: "think", summary: "", sessionCount: 0, subagents: [])
 
     private let claudeDir: URL
     private let roomPendingDir: URL
@@ -63,7 +70,7 @@ final class ClaudeCodeMonitor {
         let fm = FileManager.default
         let sessionsDir = claudeDir.appendingPathComponent("sessions", isDirectory: true)
         guard let files = try? fm.contentsOfDirectory(at: sessionsDir, includingPropertiesForKeys: nil) else {
-            return ClaudeCodeSnapshot(active: false, state: "idle", activity: "think", summary: "", sessionCount: 0)
+            return ClaudeCodeSnapshot(active: false, state: "idle", activity: "think", summary: "", sessionCount: 0, subagents: [])
         }
 
         struct Candidate {
@@ -75,6 +82,7 @@ final class ClaudeCodeMonitor {
 
         var liveCount = 0
         var best: Candidate?
+        var activeSubagents: [SubagentSnapshot] = []
 
         for file in files where file.pathExtension == "json" {
             let stem = file.deletingPathExtension().lastPathComponent
@@ -101,6 +109,10 @@ final class ClaudeCodeMonitor {
                 if let s = parsed.state { state = s }
                 activity = parsed.activity
                 if let msg = parsed.summary { summary = msg }
+
+                // 稼働中のサブエージェント（90秒以内に更新されたログ）を検出
+                let subs = scanSubagents(sessionLogURL: logURL)
+                activeSubagents.append(contentsOf: subs)
             }
 
             let prio = priority(of: state)
@@ -110,7 +122,7 @@ final class ClaudeCodeMonitor {
         }
 
         guard let best, liveCount > 0 else {
-            return ClaudeCodeSnapshot(active: false, state: "idle", activity: "think", summary: "", sessionCount: 0)
+            return ClaudeCodeSnapshot(active: false, state: "idle", activity: "think", summary: "", sessionCount: 0, subagents: [])
         }
 
         // 全セッション idle ならアプリ連動に譲るため active = false 扱い
@@ -120,8 +132,35 @@ final class ClaudeCodeMonitor {
             state: best.state,
             activity: best.activity,
             summary: best.summary,
-            sessionCount: liveCount
+            sessionCount: liveCount,
+            subagents: Array(activeSubagents.prefix(3))
         )
+    }
+
+    private func scanSubagents(sessionLogURL: URL) -> [SubagentSnapshot] {
+        let fm = FileManager.default
+        let sessionDir = sessionLogURL.deletingPathExtension()
+        let subDir = sessionDir.appendingPathComponent("subagents", isDirectory: true)
+        guard let files = try? fm.contentsOfDirectory(
+            at: subDir,
+            includingPropertiesForKeys: [.contentModificationDateKey]
+        ) else {
+            return []
+        }
+
+        let now = Date()
+        var out: [SubagentSnapshot] = []
+        for f in files where f.pathExtension == "jsonl" && f.lastPathComponent.hasPrefix("agent-") {
+            guard let mdate = (try? f.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                  now.timeIntervalSince(mdate) < 90 else {
+                continue
+            }
+            let parsed = inspectLogTail(url: f, isBusy: true)
+            let state = parsed.state ?? "working"
+            let id = f.deletingPathExtension().lastPathComponent
+            out.append(SubagentSnapshot(id: id, state: state, activity: parsed.activity))
+        }
+        return out
     }
 
     private func priority(of state: String) -> Int {

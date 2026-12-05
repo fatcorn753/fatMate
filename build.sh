@@ -31,6 +31,7 @@ swiftc \
     -framework WebKit \
     -framework CoreGraphics \
     -framework ApplicationServices \
+    -framework ServiceManagement \
     Sources/fatMate/*.swift \
     -o "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
 

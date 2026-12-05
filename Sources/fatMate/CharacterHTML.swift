@@ -211,6 +211,8 @@ html, body {
 .kun-prop-idea .id-bulb { fill: var(--warning-tint); stroke: var(--warning-text); stroke-width: 1.4; }
 .kun-prop-idea path:not(.id-bulb) { stroke: var(--warning-text); stroke-width: 1.4; fill: none; }
 .kun-prop-smoke circle { fill: var(--bg-surface); stroke: var(--text-secondary); stroke-width: 1; }
+.kun-prop-music path, .kun-prop-music circle { stroke: var(--accent-text); stroke-width: 1.5; fill: none; }
+.kun-prop-music circle { fill: var(--accent-solid); }
 
 .kun-glasses { display: none; fill: none; stroke: var(--text-primary); stroke-width: 1.4; stroke-linecap: round; }
 .kun-face .kun-glasses circle { fill: none; }
@@ -225,9 +227,10 @@ html, body {
 :is([data-motion="stand"], [data-motion="sit"])[data-state="working"][data-activity="terminal"] .kun-prop-term,
 :is([data-motion="stand"], [data-motion="sit"])[data-state="working"][data-activity="web"] .kun-prop-web,
 :is([data-motion="stand"], [data-motion="sit"])[data-state="working"][data-activity="think"] .kun-prop-think,
-:is([data-motion="stand"], [data-motion="sit"])[data-state="working"][data-activity="delegate"] .kun-prop-clip { display: inline; }
+:is([data-motion="stand"], [data-motion="sit"])[data-state="working"][data-activity="delegate"] .kun-prop-clip,
+:is([data-motion="stand"], [data-motion="sit"])[data-state="working"][data-activity="music"] .kun-prop-music { display: inline; }
 
-:is([data-motion="stand"], [data-motion="sit"])[data-state="working"]:is([data-activity="code"], [data-activity="read"], [data-activity="terminal"], [data-activity="web"], [data-activity="delegate"]) .kun-prop-type { display: none; }
+:is([data-motion="stand"], [data-motion="sit"])[data-state="working"]:is([data-activity="code"], [data-activity="read"], [data-activity="terminal"], [data-activity="web"], [data-activity="delegate"], [data-activity="music"]) .kun-prop-type { display: none; }
 :is([data-motion="stand"], [data-motion="sit"])[data-state="working"]:is([data-activity="terminal"], [data-activity="web"], [data-activity="delegate"]) .kun-hand-r { display: none; }
 
 /* 歩いているとき・ドラッグ中・落下中は小物を隠してすっきり見せる */
@@ -314,6 +317,14 @@ html, body {
 [data-activity="delegate"] .c2 { animation-delay: 0.6s; }
 [data-activity="delegate"] .c3 { animation-delay: 1.2s; }
 
+/* 音楽: 音符が浮かび、リズムに合わせてノリノリに揺れる */
+[data-state="working"][data-activity="music"] .kun-bob { animation: mate-groove 0.65s var(--ease-standard) infinite alternate; }
+[data-state="working"][data-activity="music"] .kun-sproutg { animation: kun-sway 0.65s var(--ease-standard) infinite alternate; }
+[data-state="working"][data-activity="music"] .kun-hand-l { animation: kun-tap 0.32s var(--ease-standard) infinite alternate; }
+[data-state="working"][data-activity="music"] .kun-hand-r { animation: kun-tap 0.32s var(--ease-standard) 0.16s infinite alternate; }
+[data-activity="music"] .mn1 { animation: mate-note 1.6s var(--ease-out) infinite; }
+[data-activity="music"] .mn2 { animation: mate-note 1.6s var(--ease-out) 0.8s infinite; }
+
 /* ---- デスクトップマスコット専用モーション ---- */
 [data-motion="walk"] .kun-bob { animation: mate-walk 0.38s var(--ease-standard) infinite !important; }
 [data-motion="walk"] .kun-hand-l { animation: kun-tap 0.22s var(--ease-standard) infinite alternate !important; }
@@ -389,6 +400,15 @@ html, body {
   50% { transform: translateY(-2.2px) scale(1.03, 0.97); }
   100% { transform: translateY(0) scale(1, 1); }
 }
+@keyframes mate-groove {
+  from { transform: translateY(0) rotate(-6deg) scale(1.02, 0.97); }
+  to { transform: translateY(-3px) rotate(6deg) scale(0.98, 1.03); }
+}
+@keyframes mate-note {
+  0% { opacity: 0; transform: translate(0, 3px) scale(0.75); }
+  25% { opacity: 1; }
+  100% { opacity: 0; transform: translate(4px, -9px) scale(1.05); }
+}
 </style>
 </head>
 <body>
@@ -461,6 +481,10 @@ html, body {
         <g class="kun-prop-idea"><path class="id-bulb" d="M54 3a5 5 0 0 0-3 9v2h6v-2a5 5 0 0 0-3-9Z"/><path class="id-base" d="M51.5 16.5h5"/><path class="id-ray" d="M46 5l-2-1.5M47 10.5h-2.5M62 5l2-1.5M61 10.5h2.5"/></g>
         <g class="kun-prop-smoke"><circle class="sm1" cx="12" cy="22" r="3"/><circle class="sm2" cx="8" cy="15" r="2.4"/><circle class="sm3" cx="13" cy="9" r="1.8"/></g>
         <g class="kun-prop-stale"><path class="dot1" d="M46 18h.01"/><path class="dot2" d="M50 18h.01"/><path class="dot3" d="M54 18h.01"/></g>
+        <g class="kun-prop-music">
+          <g class="mn1"><circle cx="48" cy="18" r="2.2"/><path d="M50.2 18v-8l5-1.5v7.5"/><circle cx="53" cy="16" r="2.2"/></g>
+          <g class="mn2"><circle cx="13" cy="18" r="2"/><path d="M15 18v-7l3.5-1"/></g>
+        </g>
       </svg>
     </div>
   </div>

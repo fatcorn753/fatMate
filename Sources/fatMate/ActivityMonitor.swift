@@ -11,8 +11,8 @@ final class ActivityMonitor {
     var onChange: ((UserActivitySnapshot) -> Void)?
     var relaxThresholdSeconds: TimeInterval = 12
     var idleThresholdSeconds: TimeInterval = 120
-    var propMaxDuration: TimeInterval = 25      // 連続で小物を出す上限時間
-    var propCooldownDuration: TimeInterval = 25 // 小物をしまった後の休憩時間
+    var propMaxDuration: TimeInterval = 20       // 1回あたりの小物表示時間
+    var propCooldownDuration: TimeInterval = 180 // 同じアプリ内で一度しまった後の待機時間（3分）
 
     private var timer: Timer?
     private var observer: NSObjectProtocol?
@@ -64,12 +64,20 @@ final class ActivityMonitor {
             propCooldownUntil = 0
         }
 
+        // 深夜（22時〜4時）は少し眠そうになりやすくする
+        let hour = Calendar.current.component(.hour, from: Date())
+        let effectiveIdle = (hour >= 22 || hour < 5) ? min(idleThresholdSeconds, 60) : idleThresholdSeconds
+
         let snapshot: UserActivitySnapshot
-        if idleSec >= idleThresholdSeconds {
+        if idleSec >= effectiveIdle {
             propShowingSince = nil
             snapshot = UserActivitySnapshot(state: "idle", activity: "think", appName: name)
         } else if idleSec >= relaxThresholdSeconds {
-            propShowingSince = nil
+            // 道具を出している途中で手を止めたらしまい、同じアプリ内ですぐ再登場させない
+            if propShowingSince != nil {
+                propShowingSince = nil
+                propCooldownUntil = now + propCooldownDuration
+            }
             snapshot = UserActivitySnapshot(state: "relax", activity: "think", appName: name)
         } else {
             let (rawState, rawActivity) = classify(bundle: bundle, name: lowerName)

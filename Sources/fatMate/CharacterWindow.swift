@@ -6,6 +6,27 @@ final class CharacterPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+final class PassThroughContainerView: NSView {
+    weak var interactionView: InteractionOverlayView?
+    var characterSize: CGFloat = 104
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // SVG (viewBox 64x64) の丸い体 (cx=32, cy=38, rx=20, ry=18) にピッタリ合わせた楕円判定
+        // 範囲外は nil を返すことで WKWebView にも渡さず背後へ 100% クリックスルーする
+        let centerX = bounds.midX
+        let centerY = 6.0 + characterSize * (26.0 / 64.0)
+        let rx = characterSize * (21.5 / 64.0)
+        let ry = characterSize * (20.5 / 64.0)
+
+        let nx = (point.x - centerX) / rx
+        let ny = (point.y - centerY) / ry
+        if (nx * nx + ny * ny) <= 1.0 {
+            return interactionView
+        }
+        return nil
+    }
+}
+
 final class InteractionOverlayView: NSView {
     var onDragStart: ((NSPoint) -> Void)?
     var onDragMove: ((NSPoint) -> Void)?
@@ -14,24 +35,9 @@ final class InteractionOverlayView: NSView {
     var onDoubleClick: (() -> Void)?
     var onRightClick: ((NSEvent, NSView) -> Void)?
 
-    var hitRadiusRatio: CGFloat = 0.42
-    var characterCenterYRatio: CGFloat = 0.38
-
     private var mouseDownScreenPoint: NSPoint = .zero
     private var didDrag = false
     private var clickWorkItem: DispatchWorkItem?
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        // キャラクターの円形領域だけイベントを受け取り、余白はクリックスルーにする
-        let center = NSPoint(x: bounds.midX, y: bounds.height * characterCenterYRatio)
-        let radius = min(bounds.width, bounds.height) * hitRadiusRatio
-        let dx = point.x - center.x
-        let dy = point.y - center.y
-        if (dx * dx + dy * dy) <= (radius * radius) {
-            return self
-        }
-        return nil
-    }
 
     override func mouseDown(with event: NSEvent) {
         mouseDownScreenPoint = NSEvent.mouseLocation
@@ -81,6 +87,7 @@ final class CharacterWindowController: NSObject, WKNavigationDelegate {
     let panel: CharacterPanel
     let webView: WKWebView
     let overlay: InteractionOverlayView
+    private let container: PassThroughContainerView
 
     private var isLoaded = false
     private var pendingJS: [String] = []
@@ -90,6 +97,7 @@ final class CharacterWindowController: NSObject, WKNavigationDelegate {
 
     var characterSize: CGFloat = 104 {
         didSet {
+            container.characterSize = characterSize
             updateWindowSize()
             eval("window.mate?.setSize(\(Int(characterSize)));")
         }
@@ -108,7 +116,7 @@ final class CharacterWindowController: NSObject, WKNavigationDelegate {
         panel.hasShadow = false
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        panel.ignoresMouseEvents = false
+        panel.ignoresMouseEvents = true
         panel.isMovableByWindowBackground = false
 
         let config = WKWebViewConfiguration()
@@ -120,11 +128,14 @@ final class CharacterWindowController: NSObject, WKNavigationDelegate {
         overlay = InteractionOverlayView(frame: NSRect(origin: .zero, size: initialSize))
         overlay.autoresizingMask = [.width, .height]
 
+        container = PassThroughContainerView(frame: NSRect(origin: .zero, size: initialSize))
+        container.interactionView = overlay
+        container.characterSize = 104
+
         super.init()
 
         webView.navigationDelegate = self
 
-        let container = NSView(frame: NSRect(origin: .zero, size: initialSize))
         container.wantsLayer = true
         container.layer?.backgroundColor = NSColor.clear.cgColor
         container.addSubview(webView)
@@ -163,7 +174,30 @@ final class CharacterWindowController: NSObject, WKNavigationDelegate {
 
     var characterCenterOnScreen: NSPoint {
         let f = panel.frame
-        return NSPoint(x: f.midX, y: f.minY + characterSize * 0.5)
+        return NSPoint(x: f.midX, y: f.minY + 6.0 + characterSize * (26.0 / 64.0))
+    }
+
+    /// カーソルがキャラの丸い体（楕円）の中にあるときだけマウスイベントを受け取り、外は OS レベルで完全透過する
+    func updateMousePassthrough(mouseScreenPoint: NSPoint, forceInteractive: Bool = false) {
+        if forceInteractive {
+            if panel.ignoresMouseEvents {
+                panel.ignoresMouseEvents = false
+            }
+            return
+        }
+        let f = panel.frame
+        let centerX = f.midX
+        let centerY = f.minY + 6.0 + characterSize * (26.0 / 64.0)
+        let rx = characterSize * (20.5 / 64.0)
+        let ry = characterSize * (18.5 / 64.0)
+
+        let nx = (mouseScreenPoint.x - centerX) / rx
+        let ny = (mouseScreenPoint.y - centerY) / ry
+        let inside = (nx * nx + ny * ny) <= 1.0
+        let shouldIgnore = !inside
+        if panel.ignoresMouseEvents != shouldIgnore {
+            panel.ignoresMouseEvents = shouldIgnore
+        }
     }
 
     // MARK: - JS Bridge
