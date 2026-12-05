@@ -22,7 +22,7 @@ final class PhysicsEngine {
     let windowController: CharacterWindowController
     let perchMonitor: WindowPerchMonitor
     private let highlightController = PerchHighlightController()
-    private let playfulDirector = PlayfulDirector()
+    let playfulDirector = PlayfulDirector()
 
     var mode: BehaviorMode = .autonomous {
         didSet {
@@ -240,7 +240,7 @@ final class PhysicsEngine {
             if enableWindowPerch, let surface = perchMonitor.surface(for: winNum) {
                 let dx = surface.minX - lastPerchOrigin.x
                 position.x += dx
-                position.y = surface.topY - 4
+                position.y = surface.topY - 1
                 lastPerchOrigin = NSPoint(x: surface.minX, y: surface.topY)
 
                 // ウィンドウの端からはみ出たら落下
@@ -278,7 +278,7 @@ final class PhysicsEngine {
             if enableWindowPerch && velocity.dy <= 0,
                let surface = perchMonitor.landingSurface(x: position.x, prevY: prevY, nextY: position.y) {
                 let impactSpeed = abs(velocity.dy)
-                position.y = surface.topY - 4
+                position.y = surface.topY - 1
                 windowController.triggerFx("land", durationMs: 320)
 
                 if impactSpeed >= bounceThreshold {

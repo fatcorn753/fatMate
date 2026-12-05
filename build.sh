@@ -32,6 +32,7 @@ swiftc \
     -framework CoreGraphics \
     -framework ApplicationServices \
     -framework ServiceManagement \
+    -framework SwiftUI \
     Sources/fatMate/*.swift \
     -o "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
 

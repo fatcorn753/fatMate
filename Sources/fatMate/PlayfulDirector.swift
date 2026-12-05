@@ -2,17 +2,33 @@ import AppKit
 
 /// 「わんぱく（活発）モード」の遊び道具とアクションを演出するディレクター
 final class PlayfulDirector {
+    private struct VineState {
+        var phase: VinePhase
+        var activeIndex: Int
+        var swingsDone: Int
+        var direction: Int
+        var timer: TimeInterval
+        var flightDuration: TimeInterval
+        var roundsLeft: Int        // >0 なら端で壁キックして折り返しターザン！
+        var extraSwing: Bool       // true なら1回後ろへ折り返してから次の前振りで飛ぶ
+        var swungBack: Bool        // 後ろへ振れたかどうかの記録
+    }
+
     private enum Routine {
         case idle(waitUntil: TimeInterval)
-        case vines(phase: VinePhase, activeIndex: Int, swingsDone: Int, direction: Int, timer: TimeInterval)
+        case vines(VineState)
         case stairs(phase: StairsPhase, currentStep: Int, timer: TimeInterval)
         case trampoline(phase: TrampolinePhase, bouncesDone: Int, timer: TimeInterval)
         case ball(kicksDone: Int, timer: TimeInterval)
+        case bubble(phase: BubblePhase, timer: TimeInterval, driftDir: CGFloat)
     }
 
-    private enum VinePhase { case growing, approach, swinging, flyingToNext, retracting }
+    private enum VinePhase {
+        case growing, approach, swinging, flyingToNext, flyingToWall, wallCling, retracting
+    }
     private enum StairsPhase { case appearing, approach, climbing, leap, fading }
     private enum TrampolinePhase { case appearing, approach, bouncing, fading }
+    private enum BubblePhase { case blowing, entering, floating }
 
     private let overlay = PlayPropsOverlayController()
     private var routine: Routine = .idle(waitUntil: 0)
@@ -22,14 +38,43 @@ final class PlayfulDirector {
     private var stairs: StairsProp?
     private var trampoline: TrampolineProp?
     private var ball: BallProp?
+    private var bubbles: [SoapBubbleProp] = []
+    private var sparks: [BubblePopSpark] = []
+
+    var enableVines = true {
+        didSet {
+            if !enableVines, case .vines = routine { reset() }
+        }
+    }
+    var enableStairs = true {
+        didSet {
+            if !enableStairs, case .stairs = routine { reset() }
+        }
+    }
+    var enableTrampoline = true {
+        didSet {
+            if !enableTrampoline, case .trampoline = routine { reset() }
+        }
+    }
+    var enableBall = true {
+        didSet {
+            if !enableBall, case .ball = routine { reset() }
+        }
+    }
+    var enableBubble = true {
+        didSet {
+            if !enableBubble, case .bubble = routine { reset() }
+        }
+    }
 
     var isControllingCharacter: Bool {
         switch routine {
         case .idle: return false
-        case .vines(let phase, _, _, _, _): return phase != .retracting
+        case .vines(let vs): return vs.phase != .retracting
         case .stairs(let phase, _, _): return phase != .fading
         case .trampoline(let phase, _, _): return phase != .fading
         case .ball: return true
+        case .bubble: return true
         }
     }
 
@@ -39,6 +84,8 @@ final class PlayfulDirector {
         stairs = nil
         trampoline = nil
         ball = nil
+        bubbles = []
+        sparks = []
         overlay.hide()
     }
 
@@ -70,9 +117,9 @@ final class PlayfulDirector {
                 pickNextRoutine(vf: vf, charX: position.x, windowController: windowController)
             }
 
-        case .vines(let phase, let activeIdx, let swingsDone, let dir, let timer):
+        case .vines(let vs):
             tickVines(
-                phase: phase, activeIndex: activeIdx, swingsDone: swingsDone, direction: dir, timer: timer,
+                state: vs,
                 dt: dt, vf: vf, position: &position, velocity: &velocity,
                 isGrounded: &isGrounded, facingRight: &facingRight, motion: &motion,
                 windowController: windowController
@@ -101,6 +148,14 @@ final class PlayfulDirector {
                 isGrounded: &isGrounded, facingRight: &facingRight, motion: &motion,
                 windowController: windowController
             )
+
+        case .bubble(let phase, let timer, let driftDir):
+            tickBubble(
+                phase: phase, timer: timer, driftDir: driftDir,
+                dt: dt, vf: vf, position: &position, velocity: &velocity,
+                isGrounded: &isGrounded, facingRight: &facingRight, motion: &motion,
+                windowController: windowController
+            )
         }
 
         overlay.update(
@@ -109,42 +164,82 @@ final class PlayfulDirector {
             vines: vines,
             stairs: stairs,
             trampoline: trampoline,
-            ball: ball
+            ball: ball,
+            bubbles: bubbles,
+            sparks: sparks
         )
     }
 
     // MARK: - 次の遊びを選ぶ
 
     private func pickNextRoutine(vf: NSRect, charX: CGFloat, windowController: CharacterWindowController) {
-        // 同じ遊びが連続しないようにランダム選択（ツタの確率を少し高め！）
-        let pool = [0, 0, 1, 2, 3].filter { $0 != lastActivityKind }
-        let choice = pool.randomElement() ?? 0
+        var enabled: [Int] = []
+        if enableVines { enabled.append(contentsOf: [0, 0]) } // ツタを少し出やすく
+        if enableStairs { enabled.append(1) }
+        if enableTrampoline { enabled.append(2) }
+        if enableBall { enabled.append(3) }
+        if enableBubble { enabled.append(contentsOf: [4, 4]) } // シャボン玉も出やすく
+
+        guard !enabled.isEmpty else {
+            routine = .idle(waitUntil: ProcessInfo.processInfo.systemUptime + 3.0)
+            return
+        }
+
+        // 複数種類が有効なときだけ連続回避
+        let distinctCount = Set(enabled).count
+        let pool = distinctCount > 1 ? enabled.filter { $0 != lastActivityKind } : enabled
+        let choice = pool.randomElement() ?? enabled[0]
         lastActivityKind = choice
 
         switch choice {
         case 0:
-            // 上からツタが 3 本降ってくる！
+            // 上からツタが 2〜4 本、毎回ちがうレイアウトで降ってくる！
             let topY = vf.maxY
             let span = vf.width
-            let xs = [vf.minX + span * 0.25, vf.minX + span * 0.50, vf.minX + span * 0.75]
-            let lengths: [CGFloat] = [
-                min(vf.height * 0.56, 420),
-                min(vf.height * 0.50, 380),
-                min(vf.height * 0.56, 420)
-            ]
-            vines = zip(xs, lengths).enumerated().map { idx, pair in
-                VineProp(
-                    anchor: CGPoint(x: pair.0, y: topY),
-                    targetLength: pair.1,
+            let count = [3, 3, 4, 2].randomElement() ?? 3
+            let layout = Int.random(in: 0..<3) // 0: ジグザグ, 1: 階段状に高く, 2: ランダム
+            let baseLen = min(vf.height * 0.54, 420)
+            let margin = span * 0.22
+            let usable = max(200, span - margin * 2)
+
+            vines = (0..<count).map { idx in
+                let ratio = count == 1 ? 0.5 : CGFloat(idx) / CGFloat(count - 1)
+                let jitter = CGFloat.random(in: -22...22)
+                let x = vf.minX + margin + usable * ratio + jitter
+                let len: CGFloat
+                switch layout {
+                case 0:
+                    len = baseLen + (idx % 2 == 0 ? 35 : -55)
+                case 1:
+                    len = baseLen + 45 - CGFloat(idx) * 38
+                default:
+                    len = baseLen + CGFloat.random(in: -75...50)
+                }
+                return VineProp(
+                    anchor: CGPoint(x: x, y: topY),
+                    targetLength: max(180, min(vf.height * 0.66, len)),
                     grow: 0,
-                    angle: CGFloat(idx - 1) * 0.08,
+                    angle: CGFloat.random(in: -0.10...0.10),
                     angularVel: 0
                 )
             }
-            let startIdx = charX < vf.midX ? 0 : 2
+
+            let startIdx = charX < vf.midX ? 0 : (count - 1)
             let dir = startIdx == 0 ? 1 : -1
-            routine = .vines(phase: .growing, activeIndex: startIdx, swingsDone: 0, direction: dir, timer: 0)
-            windowController.showBubble("わーい！ツタだー！", tone: "normal", durationMs: 2200)
+            let wallKickRounds = Double.random(in: 0..<1) < 0.65 ? 1 : 0
+            routine = .vines(VineState(
+                phase: .growing,
+                activeIndex: startIdx,
+                swingsDone: 0,
+                direction: dir,
+                timer: 0,
+                flightDuration: 0.5,
+                roundsLeft: wallKickRounds,
+                extraSwing: Bool.random(),
+                swungBack: false
+            ))
+            let lines = ["わーい！ツタだー！", "ターザンするよー！", "ツタあそび！"]
+            windowController.showBubble(lines.randomElement() ?? "わーい！ツタだー！", tone: "normal", durationMs: 2000)
 
         case 1:
             // ミニ階段が出現！
@@ -163,7 +258,7 @@ final class PlayfulDirector {
             routine = .trampoline(phase: .appearing, bouncesDone: 0, timer: 0)
             windowController.showBubble("ぴょんぴょんする〜！", tone: "normal", durationMs: 2000)
 
-        default:
+        case 3:
             // ボール遊び！
             let bx = max(vf.minX + 100, min(vf.maxX - 100, charX + (charX < vf.midX ? 180 : -180)))
             ball = BallProp(
@@ -173,21 +268,41 @@ final class PlayfulDirector {
             )
             routine = .ball(kicksDone: 0, timer: 0)
             windowController.showBubble("ボールあそび！", tone: "normal", durationMs: 2000)
+
+        default:
+            // シャボン玉づくり！
+            let driftDir: CGFloat = charX < vf.midX ? 1 : -1
+            let spawnX = charX + driftDir * 36
+            let spawnY = vf.minY + 46
+            bubbles.removeAll(where: { $0.isRideable })
+            bubbles.append(SoapBubbleProp(
+                position: CGPoint(x: spawnX, y: spawnY),
+                velocity: .zero,
+                radius: 8,
+                phase: 0,
+                wobble: 1.0,
+                alpha: 1.0,
+                isRideable: true
+            ))
+            routine = .bubble(phase: .blowing, timer: 0, driftDir: driftDir)
+            windowController.showBubble("ふーっ…🫧", tone: "normal", durationMs: 2000)
         }
     }
 
     // MARK: - 1. ツタ・ターザン
 
     private func tickVines(
-        phase: VinePhase, activeIndex: Int, swingsDone: Int, direction: Int, timer: TimeInterval,
+        state: VineState,
         dt: CGFloat, vf: NSRect,
         position: inout NSPoint, velocity: inout CGVector,
         isGrounded: inout Bool, facingRight: inout Bool, motion: inout String,
         windowController: CharacterWindowController
     ) {
-        let nextTimer = timer + Double(dt)
+        var vs = state
+        vs.timer += Double(dt)
+        let vineGravity: CGFloat = 1450
 
-        switch phase {
+        switch vs.phase {
         case .growing:
             var allGrown = true
             for i in vines.indices {
@@ -195,94 +310,218 @@ final class PlayfulDirector {
                 if vines[i].grow < 1.0 { allGrown = false }
             }
             if allGrown {
-                routine = .vines(phase: .approach, activeIndex: activeIndex, swingsDone: 0, direction: direction, timer: 0)
-            } else {
-                routine = .vines(phase: .growing, activeIndex: activeIndex, swingsDone: 0, direction: direction, timer: nextTimer)
+                vs.phase = .approach
+                vs.timer = 0
             }
+            routine = .vines(vs)
 
         case .approach:
-            guard vines.indices.contains(activeIndex) else { finishPlay(); return }
-            let tip = vines[activeIndex].tipPoint
-            let targetX = tip.x - CGFloat(direction) * 60
+            guard vines.indices.contains(vs.activeIndex) else { finishPlay(); return }
+            let tip = vines[vs.activeIndex].tipPoint
+            let targetX = tip.x - CGFloat(vs.direction) * 95
             let dx = targetX - position.x
-            if abs(dx) > 16 && nextTimer < 2.2 {
-                let speed: CGFloat = 175
+            if abs(dx) > 14 && vs.timer < 2.2 {
+                let speed: CGFloat = 185
                 position.x += (dx > 0 ? 1 : -1) * min(abs(dx), speed * dt)
                 facingRight = dx > 0
                 motion = "walk"
-                routine = .vines(phase: .approach, activeIndex: activeIndex, swingsDone: swingsDone, direction: direction, timer: nextTimer)
+                routine = .vines(vs)
             } else {
-                // ツタへ向かってぴょんと飛びつく！
                 isGrounded = false
-                let dy = max(80, tip.y - position.y)
-                velocity = CGVector(dx: (tip.x - position.x) * 2.2, dy: sqrt(2 * 1650 * (dy + 30)))
-                facingRight = direction > 0
+                let targetPos = CGPoint(x: tip.x, y: tip.y - 44)
+                let (vel, dur) = parabolicJump(from: position, to: targetPos, gravity: vineGravity, speedDiv: 560)
+                velocity = vel
+                facingRight = vs.direction > 0
                 motion = "fall"
-                routine = .vines(phase: .flyingToNext, activeIndex: activeIndex, swingsDone: swingsDone, direction: direction, timer: 0)
+                vs.phase = .flyingToNext
+                vs.timer = 0
+                vs.flightDuration = dur
+                routine = .vines(vs)
             }
 
         case .flyingToNext:
-            guard vines.indices.contains(activeIndex) else { finishPlay(); return }
-            let tip = vines[activeIndex].tipPoint
-            velocity.dy -= 1650 * dt
+            guard vines.indices.contains(vs.activeIndex) else { finishPlay(); return }
+            let tip = vines[vs.activeIndex].tipPoint
+            let targetPos = CGPoint(x: tip.x, y: tip.y - 44)
+
+            velocity.dy -= vineGravity * dt
+            position.x += velocity.dx * dt
+            position.y += velocity.dy * dt
+            let remaining = vs.flightDuration - vs.timer
+            if remaining < 0.12 && remaining > 0 {
+                let blend = CGFloat(1.0 - remaining / 0.12) * 0.25
+                position.x += (targetPos.x - position.x) * blend
+                position.y += (targetPos.y - position.y) * blend
+            }
+            motion = "fall"
+
+            let dist = hypot(position.x - targetPos.x, position.y - targetPos.y)
+            if vs.timer >= vs.flightDuration || (vs.timer > 0.18 && dist < 16) {
+                // ワープせず今のツタの角度のままキャッチし、飛び込んだ横速度をそのまま振り子角速度へ変換
+                let len = max(120, vines[vs.activeIndex].currentLength)
+                let injectedAngVel = (velocity.dx / len) * 1.15
+                let minSwingVel: CGFloat = 1.95
+                let signedVel = abs(injectedAngVel) >= minSwingVel
+                    ? injectedAngVel
+                    : CGFloat(vs.direction) * minSwingVel
+                vines[vs.activeIndex].angularVel = max(-3.3, min(3.3, signedVel))
+                position = targetPos
+                windowController.triggerFx("poke", durationMs: 260)
+                if vs.swingsDone == 0 {
+                    windowController.showBubble("あーああー！", tone: "normal", durationMs: 1600)
+                }
+                vs.phase = .swinging
+                vs.timer = 0
+                vs.extraSwing = Bool.random()
+                vs.swungBack = false
+                routine = .vines(vs)
+            } else {
+                routine = .vines(vs)
+            }
+
+        case .swinging:
+            guard vines.indices.contains(vs.activeIndex) else { finishPlay(); return }
+            let len = max(120, vines[vs.activeIndex].currentLength)
+            let acc = -(2200.0 / len) * sin(vines[vs.activeIndex].angle)
+            vines[vs.activeIndex].angularVel += acc * dt
+
+            // 最下点付近で進行方向へ振れているときに少しだけブランコを漕ぐ（失速防止）
+            let angleInDir = vines[vs.activeIndex].angle * CGFloat(vs.direction)
+            let velInDir = vines[vs.activeIndex].angularVel * CGFloat(vs.direction)
+            if abs(vines[vs.activeIndex].angle) < 0.25 && velInDir > 0 && abs(vines[vs.activeIndex].angularVel) < 2.8 {
+                vines[vs.activeIndex].angularVel += CGFloat(vs.direction) * 2.4 * dt
+            }
+            vines[vs.activeIndex].angularVel *= 0.997
+            vines[vs.activeIndex].angle += vines[vs.activeIndex].angularVel * dt
+
+            // 後ろ方向へ振れたことを記録（2回目スイング用）
+            if angleInDir < -0.18 {
+                vs.swungBack = true
+            }
+
+            let tip = vines[vs.activeIndex].tipPoint
+            position = NSPoint(x: tip.x, y: tip.y - 44)
+            isGrounded = false
+            facingRight = vines[vs.activeIndex].angularVel >= 0
+            motion = "drag"
+
+            // 必ず「進行方向へ勢いよく前へ振り上がっている瞬間」にだけリリースする！
+            let forwardMomentum = angleInDir > 0.30 && velInDir > 0.45
+            let readyToRelease: Bool
+            if vs.extraSwing {
+                readyToRelease = vs.swungBack && forwardMomentum
+            } else {
+                readyToRelease = vs.timer > 0.20 && forwardMomentum
+            }
+
+            if readyToRelease {
+                // たまに 1 本飛ばしのスーパーアクロバット！
+                let skipTwo = vs.activeIndex + vs.direction * 2
+                let step = (vines.indices.contains(skipTwo) && Double.random(in: 0..<1) < 0.22) ? 2 : 1
+                let nextIdx = vs.activeIndex + vs.direction * step
+
+                if vines.indices.contains(nextIdx) {
+                    let nextTip = vines[nextIdx].tipPoint
+                    let targetPos = CGPoint(x: nextTip.x, y: nextTip.y - 44)
+                    let (vel, dur) = parabolicJump(from: position, to: targetPos, gravity: vineGravity, speedDiv: step == 2 ? 720 : 620)
+                    velocity = vel
+                    motion = "fall"
+                    if step == 2 {
+                        windowController.showBubble("だーいジャンプ！", tone: "normal", durationMs: 1400)
+                    }
+                    vs.phase = .flyingToNext
+                    vs.activeIndex = nextIdx
+                    vs.swingsDone += 1
+                    vs.timer = 0
+                    vs.flightDuration = dur
+                    routine = .vines(vs)
+                } else if vs.roundsLeft > 0 {
+                    // 壁キック折り返しへ！画面端の壁めがけて飛び出す！
+                    let wallX = vs.direction > 0 ? (vf.maxX - 38) : (vf.minX + 38)
+                    let wallY = max(vf.minY + 140, min(vf.maxY - 120, position.y + 40))
+                    let (vel, dur) = parabolicJump(from: position, to: CGPoint(x: wallX, y: wallY), gravity: vineGravity, speedDiv: 680)
+                    velocity = vel
+                    motion = "fall"
+                    vs.phase = .flyingToWall
+                    vs.timer = 0
+                    vs.flightDuration = dur
+                    routine = .vines(vs)
+                } else {
+                    // フィニッシュ！スイングの接線速度で気持ちよく大ジャンプ着地！
+                    let tangentialVx = cos(vines[vs.activeIndex].angle) * vines[vs.activeIndex].angularVel * len
+                    velocity = CGVector(
+                        dx: max(-380, min(380, tangentialVx * 0.78 + CGFloat(vs.direction) * 130)),
+                        dy: 480
+                    )
+                    motion = "fall"
+                    windowController.triggerFx("cheer", durationMs: 750)
+                    windowController.showBubble("やっほー！✨", tone: "normal", durationMs: 2000)
+                    vs.phase = .retracting
+                    vs.swingsDone += 1
+                    vs.timer = 0
+                    routine = .vines(vs)
+                }
+            } else {
+                routine = .vines(vs)
+            }
+
+        case .flyingToWall:
+            velocity.dy -= vineGravity * dt
             position.x += velocity.dx * dt
             position.y += velocity.dy * dt
             motion = "fall"
 
-            // ツタ先端に近づいたらキャッチ！
-            let dist = hypot(position.x - tip.x, (position.y + 42) - tip.y)
-            if dist < 58 || nextTimer > 0.65 {
-                // 振り子に勢いを付けてスイング開始！
-                vines[activeIndex].angle = -CGFloat(direction) * 0.52
-                vines[activeIndex].angularVel = CGFloat(direction) * 2.5
-                windowController.triggerFx("poke", durationMs: 360)
-                if swingsDone == 0 {
-                    windowController.showBubble("あーああー！", tone: "normal", durationMs: 1800)
-                }
-                routine = .vines(phase: .swinging, activeIndex: activeIndex, swingsDone: swingsDone, direction: direction, timer: 0)
+            let wallX = vs.direction > 0 ? (vf.maxX - 38) : (vf.minX + 38)
+            let hitWall = (vs.direction > 0 && position.x >= wallX) || (vs.direction < 0 && position.x <= wallX)
+            if hitWall || vs.timer >= vs.flightDuration {
+                position.x = wallX
+                velocity = .zero
+                // 壁にペタッと張り付いて一瞬溜める
+                facingRight = vs.direction < 0
+                motion = "sit"
+                windowController.triggerFx("land", durationMs: 220)
+                vs.phase = .wallCling
+                vs.timer = 0
+                routine = .vines(vs)
             } else {
-                routine = .vines(phase: .flyingToNext, activeIndex: activeIndex, swingsDone: swingsDone, direction: direction, timer: nextTimer)
+                routine = .vines(vs)
             }
 
-        case .swinging:
-            guard vines.indices.contains(activeIndex) else { finishPlay(); return }
-            let len = max(120, vines[activeIndex].currentLength)
-            let acc = -(980.0 / len) * sin(vines[activeIndex].angle)
-            vines[activeIndex].angularVel += acc * dt
-            vines[activeIndex].angularVel *= 0.996
-            vines[activeIndex].angle += vines[activeIndex].angularVel * dt
+        case .wallCling:
+            motion = "sit"
+            if vs.timer >= 0.22 {
+                // 壁キック！逆方向へ蹴り返して、必ず画面内側にあるツタへ飛び乗る
+                vs.direction = -vs.direction
+                vs.roundsLeft -= 1
 
-            let tip = vines[activeIndex].tipPoint
-            position = NSPoint(x: tip.x, y: tip.y - 44)
-            isGrounded = false
-            facingRight = vines[activeIndex].angularVel >= 0
-            motion = "drag" // ツタにぶら下がって手足を揺らす可愛い姿勢
-
-            // スイングが進んで進行方向に振り切ったら次のツタへ飛び移る or 大ジャンプ着地！
-            let swungTowardDir = (direction > 0 && vines[activeIndex].angle > 0.44 && vines[activeIndex].angularVel > 0)
-                || (direction < 0 && vines[activeIndex].angle < -0.44 && vines[activeIndex].angularVel < 0)
-
-            if (swungTowardDir && nextTimer > 0.55) || nextTimer > 1.8 {
-                let nextIdx = activeIndex + direction
-                if vines.indices.contains(nextIdx) {
-                    // 隣のツタへ飛び移る！
-                    let nextTip = vines[nextIdx].tipPoint
-                    velocity = CGVector(
-                        dx: (nextTip.x - position.x) * 2.1,
-                        dy: 420
-                    )
-                    motion = "fall"
-                    routine = .vines(phase: .flyingToNext, activeIndex: nextIdx, swingsDone: swingsDone + 1, direction: direction, timer: 0)
+                let innerIdx = vs.activeIndex + vs.direction
+                let returnIdx: Int
+                if vines.indices.contains(innerIdx) {
+                    returnIdx = innerIdx
                 } else {
-                    // フィニッシュ！大ジャンプして着地＆バウンド！
-                    velocity = CGVector(dx: CGFloat(direction) * 240, dy: 460)
-                    motion = "fall"
-                    windowController.triggerFx("cheer", durationMs: 750)
-                    windowController.showBubble("やっほー！✨", tone: "normal", durationMs: 2000)
-                    routine = .vines(phase: .retracting, activeIndex: activeIndex, swingsDone: swingsDone + 1, direction: direction, timer: 0)
+                    returnIdx = max(0, min(vines.count - 1, vs.activeIndex))
                 }
+
+                // 狙うツタがまだ壁側に傾いていれば自然な内側角度に収める
+                let tip = vines[returnIdx].tipPoint
+                let safeTargetX = vs.direction > 0
+                    ? max(position.x + 120, tip.x)
+                    : min(position.x - 120, tip.x)
+                let targetPos = CGPoint(x: safeTargetX, y: tip.y - 44)
+                let (vel, dur) = parabolicJump(from: position, to: targetPos, gravity: vineGravity, speedDiv: 680)
+                velocity = vel
+                facingRight = vs.direction > 0
+                motion = "fall"
+                windowController.triggerFx("poke", durationMs: 320)
+                windowController.showBubble("かべキック！⚡", tone: "normal", durationMs: 1600)
+
+                vs.phase = .flyingToNext
+                vs.activeIndex = returnIdx
+                vs.timer = 0
+                vs.flightDuration = dur
+                routine = .vines(vs)
             } else {
-                routine = .vines(phase: .swinging, activeIndex: activeIndex, swingsDone: swingsDone, direction: direction, timer: nextTimer)
+                routine = .vines(vs)
             }
 
         case .retracting:
@@ -295,9 +534,18 @@ final class PlayfulDirector {
                 vines = []
                 finishPlay()
             } else {
-                routine = .vines(phase: .retracting, activeIndex: activeIndex, swingsDone: swingsDone, direction: direction, timer: nextTimer)
+                routine = .vines(vs)
             }
         }
+    }
+
+    private func parabolicJump(from start: CGPoint, to target: CGPoint, gravity: CGFloat, speedDiv: CGFloat) -> (CGVector, TimeInterval) {
+        let dist = hypot(target.x - start.x, target.y - start.y)
+        let dur = max(0.34, min(0.58, Double(dist / speedDiv)))
+        let t = CGFloat(dur)
+        let vx = (target.x - start.x) / t
+        let vy = (target.y - start.y + 0.5 * gravity * t * t) / t
+        return (CGVector(dx: vx, dy: vy), dur)
     }
 
     // MARK: - 2. ミニ階段あそび
@@ -521,19 +769,157 @@ final class PlayfulDirector {
         }
     }
 
+    // MARK: - 5. シャボン玉ふわふわ浮遊
+
+    private func tickBubble(
+        phase: BubblePhase, timer: TimeInterval, driftDir: CGFloat,
+        dt: CGFloat, vf: NSRect,
+        position: inout NSPoint, velocity: inout CGVector,
+        isGrounded: inout Bool, facingRight: inout Bool, motion: inout String,
+        windowController: CharacterWindowController
+    ) {
+        guard let rideIdx = bubbles.firstIndex(where: { $0.isRideable }) else {
+            finishPlay()
+            return
+        }
+        let nextTimer = timer + Double(dt)
+        let targetRadius = max(56, windowController.characterSize * 0.60)
+        let charCenterOffsetY = windowController.characterSize * (26.0 / 64.0)
+
+        switch phase {
+        case .blowing:
+            facingRight = driftDir > 0
+            motion = "stand"
+            let growDuration: TimeInterval = 1.4
+            let u = CGFloat(min(1.0, nextTimer / growDuration))
+            bubbles[rideIdx].radius = 8 + (targetRadius - 8) * (1 - pow(1 - u, 2))
+            bubbles[rideIdx].position = CGPoint(
+                x: position.x + driftDir * (26 + bubbles[rideIdx].radius * 0.72),
+                y: position.y + charCenterOffsetY + u * 26
+            )
+            bubbles[rideIdx].wobble = 0.8
+
+            // 途中で飾りシャボン玉も 2〜3 個ぷかぷか追加（壁に当たるまで消えない！）
+            if (timer < 0.45 && nextTimer >= 0.45) || (timer < 0.95 && nextTimer >= 0.95) {
+                bubbles.append(SoapBubbleProp(
+                    position: CGPoint(x: position.x + driftDir * 28, y: position.y + charCenterOffsetY + 12),
+                    velocity: CGVector(dx: driftDir * CGFloat.random(in: 24...58), dy: CGFloat.random(in: 34...62)),
+                    radius: CGFloat.random(in: 12...22),
+                    phase: CGFloat.random(in: 0...6),
+                    wobble: 0.4,
+                    alpha: 0.95,
+                    isRideable: false
+                ))
+            }
+
+            if nextTimer >= growDuration {
+                windowController.triggerFx("poke", durationMs: 320)
+                windowController.showBubble("はいるよー！🫧", tone: "normal", durationMs: 1800)
+                routine = .bubble(phase: .entering, timer: 0, driftDir: driftDir)
+            } else {
+                routine = .bubble(phase: .blowing, timer: nextTimer, driftDir: driftDir)
+            }
+
+        case .entering:
+            // シャボン玉の中へぴょんと飛び込む！
+            let dur: TimeInterval = 0.36
+            let u = CGFloat(min(1.0, nextTimer / dur))
+            let destX = bubbles[rideIdx].position.x
+            let destY = bubbles[rideIdx].position.y - charCenterOffsetY
+            position.x += (destX - position.x) * min(1, dt * 11)
+            position.y += (destY - position.y) * min(1, dt * 11) + sin(u * .pi) * 2.5
+            isGrounded = false
+            motion = "fall"
+
+            if nextTimer >= dur {
+                position = NSPoint(x: destX, y: destY)
+                bubbles[rideIdx].velocity = CGVector(
+                    dx: driftDir * CGFloat.random(in: 38...68),
+                    dy: CGFloat.random(in: 34...52)
+                )
+                bubbles[rideIdx].wobble = 1.2
+                windowController.triggerFx("cheer", durationMs: 650)
+                windowController.showBubble("ふわふわ〜✨", tone: "normal", durationMs: 2200)
+                routine = .bubble(phase: .floating, timer: 0, driftDir: driftDir)
+            } else {
+                routine = .bubble(phase: .entering, timer: nextTimer, driftDir: driftDir)
+            }
+
+        case .floating:
+            // 壁（画面の上端・左端・右端）に触れるまで割れずにふわふわ浮遊！
+            bubbles[rideIdx].phase += dt * 2.2
+            bubbles[rideIdx].wobble = max(0, bubbles[rideIdx].wobble - dt * 1.4)
+
+            let swayX = sin(bubbles[rideIdx].phase * 0.9) * 28
+            let swayY = cos(bubbles[rideIdx].phase * 1.3) * 10
+            bubbles[rideIdx].position.x += (bubbles[rideIdx].velocity.dx + swayX) * dt
+            bubbles[rideIdx].position.y += (bubbles[rideIdx].velocity.dy + swayY) * dt
+
+            // キャラをシャボン玉の中心にすっぽり配置
+            position = NSPoint(
+                x: bubbles[rideIdx].position.x,
+                y: bubbles[rideIdx].position.y - charCenterOffsetY
+            )
+            isGrounded = false
+            facingRight = (bubbles[rideIdx].velocity.dx + swayX) >= 0
+            motion = "sit"
+
+            // 壁（画面の上端・左右端）に触れたらパチン！と割れる
+            let b = bubbles[rideIdx]
+            let hitWall = (b.position.x - b.radius <= vf.minX)
+                || (b.position.x + b.radius >= vf.maxX)
+                || (b.position.y + b.radius >= vf.maxY)
+
+            if hitWall {
+                spawnPopSparks(at: b.position, radius: b.radius, count: 14)
+                bubbles.remove(at: rideIdx)
+                velocity = CGVector(dx: -b.velocity.dx * 0.3, dy: 90)
+                motion = "fall"
+                windowController.triggerFx("poke", durationMs: 420)
+                windowController.showBubble("パチン！🫧", tone: "normal", durationMs: 1800)
+                finishPlay()
+            } else {
+                routine = .bubble(phase: .floating, timer: nextTimer, driftDir: driftDir)
+            }
+        }
+    }
+
+    private func spawnPopSparks(at center: CGPoint, radius: CGFloat, count: Int) {
+        for i in 0..<count {
+            let angle = (CGFloat(i) / CGFloat(count)) * .pi * 2 + CGFloat.random(in: -0.2...0.2)
+            let speed = CGFloat.random(in: 75...195)
+            sparks.append(BubblePopSpark(
+                position: CGPoint(x: center.x + cos(angle) * radius * 0.85, y: center.y + sin(angle) * radius * 0.85),
+                velocity: CGVector(dx: cos(angle) * speed, dy: sin(angle) * speed),
+                radius: CGFloat.random(in: 3.0...6.5),
+                hue: CGFloat.random(in: 0.45...0.92),
+                life: 1.0
+            ))
+        }
+    }
+
     // MARK: - 補助物理
 
     private func updateAmbientProps(dt: CGFloat, vf: NSRect) {
         // 空いているツタも風にゆらゆら揺れる
         for i in vines.indices {
-            if case .vines(.swinging, let activeIdx, _, _, _) = routine, i == activeIdx {
+            if case .vines(let vs) = routine, vs.phase == .swinging, i == vs.activeIndex {
                 continue
             }
             let len = max(120, vines[i].currentLength)
-            let acc = -(650.0 / len) * sin(vines[i].angle)
+            let acc = -(1450.0 / len) * sin(vines[i].angle)
             vines[i].angularVel += acc * dt
-            vines[i].angularVel *= 0.985
-            vines[i].angle += vines[i].angularVel * dt
+            vines[i].angularVel *= 0.982
+            let nextAngle = vines[i].angle + vines[i].angularVel * dt
+            if nextAngle > 0.72 {
+                vines[i].angle = 0.72
+                if vines[i].angularVel > 0 { vines[i].angularVel = 0 }
+            } else if nextAngle < -0.72 {
+                vines[i].angle = -0.72
+                if vines[i].angularVel < 0 { vines[i].angularVel = 0 }
+            } else {
+                vines[i].angle = nextAngle
+            }
         }
 
         // トランポリンのしなり戻し
@@ -567,6 +953,34 @@ final class PlayfulDirector {
                 b.velocity.dx = -abs(b.velocity.dx) * 0.78
             }
             ball = b
+        }
+
+        // 飾りシャボン玉（壁に触れるまでずっと消えずにふわふわ漂う）
+        for i in stride(from: bubbles.count - 1, through: 0, by: -1) {
+            guard !bubbles[i].isRideable else { continue }
+            bubbles[i].phase += dt * 2.4
+            let sway = sin(bubbles[i].phase) * 20
+            bubbles[i].position.x += (bubbles[i].velocity.dx + sway) * dt
+            bubbles[i].position.y += bubbles[i].velocity.dy * dt
+
+            let b = bubbles[i]
+            if b.position.x - b.radius <= vf.minX
+                || b.position.x + b.radius >= vf.maxX
+                || b.position.y + b.radius >= vf.maxY {
+                spawnPopSparks(at: b.position, radius: b.radius, count: 6)
+                bubbles.remove(at: i)
+            }
+        }
+
+        // パチンッと弾けたしぶきパーティクル
+        for i in stride(from: sparks.count - 1, through: 0, by: -1) {
+            sparks[i].velocity.dy -= 420 * dt
+            sparks[i].position.x += sparks[i].velocity.dx * dt
+            sparks[i].position.y += sparks[i].velocity.dy * dt
+            sparks[i].life -= dt * 2.1
+            if sparks[i].life <= 0 {
+                sparks.remove(at: i)
+            }
         }
     }
 

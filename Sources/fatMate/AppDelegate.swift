@@ -1,5 +1,6 @@
 import AppKit
 import ServiceManagement
+import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let windowController = CharacterWindowController()
@@ -10,6 +11,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let claudeMonitor = ClaudeCodeMonitor()
     private let musicMonitor = MusicMonitor()
     private let subagentManager = SubagentMateManager()
+    private let settingsModel = MateSettingsModel()
+    private let popover = NSPopover()
 
     private var statusItem: NSStatusItem?
 
@@ -23,6 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         loadPreferences()
+        setupSettingsModel()
         setupStatusBar()
         setupInteractions()
         setupMonitors()
@@ -59,6 +63,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if d.object(forKey: "enableTypingSync") != nil { enableTypingSync = d.bool(forKey: "enableTypingSync") }
         if d.object(forKey: "enableClaudeSync") != nil { enableClaudeSync = d.bool(forKey: "enableClaudeSync") }
         if d.object(forKey: "enableMusicSync") != nil { enableMusicSync = d.bool(forKey: "enableMusicSync") }
+        if d.object(forKey: "playVines") != nil { physics.playfulDirector.enableVines = d.bool(forKey: "playVines") }
+        if d.object(forKey: "playStairs") != nil { physics.playfulDirector.enableStairs = d.bool(forKey: "playStairs") }
+        if d.object(forKey: "playTrampoline") != nil { physics.playfulDirector.enableTrampoline = d.bool(forKey: "playTrampoline") }
+        if d.object(forKey: "playBall") != nil { physics.playfulDirector.enableBall = d.bool(forKey: "playBall") }
+        if d.object(forKey: "playBubble") != nil { physics.playfulDirector.enableBubble = d.bool(forKey: "playBubble") }
         if let savedAccent = d.string(forKey: "accent") { accent = savedAccent }
         let savedSize = d.double(forKey: "characterSize")
         if savedSize >= 70 && savedSize <= 180 {
@@ -74,6 +83,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         d.set(enableTypingSync, forKey: "enableTypingSync")
         d.set(enableClaudeSync, forKey: "enableClaudeSync")
         d.set(enableMusicSync, forKey: "enableMusicSync")
+        d.set(physics.playfulDirector.enableVines, forKey: "playVines")
+        d.set(physics.playfulDirector.enableStairs, forKey: "playStairs")
+        d.set(physics.playfulDirector.enableTrampoline, forKey: "playTrampoline")
+        d.set(physics.playfulDirector.enableBall, forKey: "playBall")
+        d.set(physics.playfulDirector.enableBubble, forKey: "playBubble")
         d.set(accent, forKey: "accent")
         d.set(Double(windowController.characterSize), forKey: "characterSize")
     }
@@ -225,13 +239,126 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 button.title = "🌱"
             }
-            button.toolTip = "fatMate"
+            button.toolTip = "fatMate 設定"
+            button.action = #selector(togglePopover(_:))
+            button.target = self
         }
-        let menu = NSMenu()
-        menu.delegate = self
-        populateMenu(menu)
-        item.menu = menu
+        popover.behavior = .transient
+        popover.animates = true
+        popover.contentViewController = NSHostingController(rootView: MenuPopoverView(model: settingsModel))
         statusItem = item
+    }
+
+    private func setupSettingsModel() {
+        syncSettingsModelFromState()
+
+        settingsModel.onModeChange = { [weak self] mode in
+            guard let self else { return }
+            self.physics.mode = mode
+            self.savePreferences()
+            self.announceMode(mode)
+        }
+        settingsModel.onToysChange = { [weak self] in
+            guard let self else { return }
+            self.physics.playfulDirector.enableVines = self.settingsModel.enableVines
+            self.physics.playfulDirector.enableStairs = self.settingsModel.enableStairs
+            self.physics.playfulDirector.enableTrampoline = self.settingsModel.enableTrampoline
+            self.physics.playfulDirector.enableBall = self.settingsModel.enableBall
+            self.physics.playfulDirector.enableBubble = self.settingsModel.enableBubble
+            self.savePreferences()
+        }
+        settingsModel.onSyncChange = { [weak self] in
+            guard let self else { return }
+            self.enableAppSync = self.settingsModel.enableAppSync
+            self.physics.enableWindowPerch = self.settingsModel.enableWindowPerch
+            self.enableMusicSync = self.settingsModel.enableMusicSync
+            self.enableClaudeSync = self.settingsModel.enableClaudeSync
+            self.subagentManager.sync(subagents: self.claudeMonitor.current.subagents, enabled: self.enableClaudeSync)
+            self.savePreferences()
+            self.refreshLogicalState()
+        }
+        settingsModel.onTypingToggle = { [weak self] newVal in
+            guard let self else { return }
+            if !self.inputMonitor.isAccessibilityGranted {
+                self.inputMonitor.requestAccessibilityPrompt()
+                self.settingsModel.enableTypingSync = false
+                return
+            }
+            self.enableTypingSync = newVal
+            if newVal { self.inputMonitor.start() } else { self.inputMonitor.stop() }
+            self.savePreferences()
+        }
+        settingsModel.onOpenAccessibility = { [weak self] in
+            self?.openAccessibility()
+        }
+        settingsModel.onAppearanceChange = { [weak self] in
+            guard let self else { return }
+            self.windowController.characterSize = CGFloat(self.settingsModel.characterSize)
+            self.accent = self.settingsModel.accent
+            self.windowController.setAccent(self.accent)
+            self.subagentManager.setAccent(self.accent)
+            self.savePreferences()
+        }
+        settingsModel.onLaunchAtLoginToggle = { [weak self] _ in
+            self?.toggleLaunchAtLogin()
+            self?.settingsModel.launchAtLogin = (SMAppService.mainApp.status == .enabled)
+        }
+        settingsModel.onResetPosition = { [weak self] in
+            self?.physics.resetToCenter()
+        }
+        settingsModel.onQuit = { [weak self] in
+            self?.quitApp()
+        }
+    }
+
+    private func syncSettingsModelFromState() {
+        settingsModel.mode = physics.mode
+        settingsModel.enableVines = physics.playfulDirector.enableVines
+        settingsModel.enableStairs = physics.playfulDirector.enableStairs
+        settingsModel.enableTrampoline = physics.playfulDirector.enableTrampoline
+        settingsModel.enableBall = physics.playfulDirector.enableBall
+        settingsModel.enableBubble = physics.playfulDirector.enableBubble
+
+        settingsModel.enableAppSync = enableAppSync
+        settingsModel.enableWindowPerch = physics.enableWindowPerch
+        settingsModel.enableMusicSync = enableMusicSync
+        settingsModel.enableTypingSync = enableTypingSync
+        settingsModel.enableClaudeSync = enableClaudeSync
+
+        settingsModel.characterSize = Double(windowController.characterSize)
+        settingsModel.accent = accent
+        settingsModel.launchAtLogin = (SMAppService.mainApp.status == .enabled)
+
+        settingsModel.isAccessibilityGranted = inputMonitor.isAccessibilityGranted
+        settingsModel.isMusicPlaying = musicMonitor.isPlaying
+        settingsModel.claudeSessionCount = claudeMonitor.current.sessionCount
+        settingsModel.claudeSubagentCount = claudeMonitor.current.subagents.count
+    }
+
+    @objc private func togglePopover(_ sender: AnyObject?) {
+        guard let button = statusItem?.button else { return }
+        if popover.isShown {
+            popover.performClose(sender)
+        } else {
+            syncSettingsModelFromState()
+            if let vc = popover.contentViewController {
+                vc.view.layoutSubtreeIfNeeded()
+                let fit = vc.view.fittingSize
+                popover.contentSize = NSSize(width: max(296, fit.width), height: fit.height)
+            }
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            popover.contentViewController?.view.window?.makeKey()
+        }
+    }
+
+    private func announceMode(_ mode: BehaviorMode) {
+        switch mode {
+        case .autonomous: windowController.showBubble("自由にうろうろするね！", durationMs: 1800)
+        case .playful: windowController.showBubble("いっぱいあそぶよー！✨", durationMs: 2000)
+        case .followCursor: windowController.showBubble("ついてくよ〜！", durationMs: 1800)
+        case .sit: windowController.showBubble("ここで見守ってるね", durationMs: 1800)
+        case .sleep: windowController.showBubble("おやすみ…", durationMs: 1800)
+        }
     }
 
     private func buildMenu() -> NSMenu {
@@ -255,6 +382,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item.state = (physics.mode == mode) ? .on : .off
             menu.addItem(item)
         }
+
+        // わんぱくモードの遊び道具 ON/OFF サブメニュー
+        let toysMenu = NSMenu()
+        let toySpecs: [(String, String, Bool)] = [
+            ("ツタ・ターザン", "vines", physics.playfulDirector.enableVines),
+            ("ミニ階段", "stairs", physics.playfulDirector.enableStairs),
+            ("トランポリン", "trampoline", physics.playfulDirector.enableTrampoline),
+            ("ボール遊び", "ball", physics.playfulDirector.enableBall),
+            ("シャボン玉", "bubble", physics.playfulDirector.enableBubble)
+        ]
+        for (title, key, isOn) in toySpecs {
+            let item = NSMenuItem(title: title, action: #selector(togglePlayToy(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = key
+            item.state = isOn ? .on : .off
+            toysMenu.addItem(item)
+        }
+        let toysRoot = NSMenuItem(title: "あそび道具", action: nil, keyEquivalent: "")
+        toysRoot.submenu = toysMenu
+        menu.addItem(toysRoot)
 
         menu.addItem(.separator())
 
@@ -350,14 +497,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func selectMode(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let mode = BehaviorMode(rawValue: raw) else { return }
         physics.mode = mode
+        syncSettingsModelFromState()
         savePreferences()
-        switch mode {
-        case .autonomous: windowController.showBubble("自由にうろうろするね！", durationMs: 1800)
-        case .playful: windowController.showBubble("いっぱいあそぶよー！✨", durationMs: 2000)
-        case .followCursor: windowController.showBubble("ついてくよ〜！", durationMs: 1800)
-        case .sit: windowController.showBubble("ここで見守ってるね", durationMs: 1800)
-        case .sleep: windowController.showBubble("おやすみ…", durationMs: 1800)
-        }
+        announceMode(mode)
     }
 
     @objc private func toggleAppSync() {
@@ -375,6 +517,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         enableMusicSync.toggle()
         savePreferences()
         refreshLogicalState()
+    }
+
+    @objc private func togglePlayToy(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String else { return }
+        switch key {
+        case "vines": physics.playfulDirector.enableVines.toggle()
+        case "stairs": physics.playfulDirector.enableStairs.toggle()
+        case "trampoline": physics.playfulDirector.enableTrampoline.toggle()
+        case "ball": physics.playfulDirector.enableBall.toggle()
+        case "bubble": physics.playfulDirector.enableBubble.toggle()
+        default: break
+        }
+        savePreferences()
     }
 
     @objc private func toggleTypingSync() {

@@ -18,7 +18,8 @@ let package = Package(
                 .linkedFramework("WebKit"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("ApplicationServices"),
-                .linkedFramework("ServiceManagement")
+                .linkedFramework("ServiceManagement"),
+                .linkedFramework("SwiftUI")
             ]
         )
     ]

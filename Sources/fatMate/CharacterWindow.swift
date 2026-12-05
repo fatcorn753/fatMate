@@ -161,15 +161,20 @@ final class CharacterWindowController: NSObject, WKNavigationDelegate {
         panel.setFrame(frame, display: true)
     }
 
+    /// ウィンドウ下端から SVG の体の一番下（y=57/64）までの余白
+    private var footInset: CGFloat {
+        6.0 + characterSize * (7.0 / 64.0)
+    }
+
     func setPosition(bottomCenter: NSPoint) {
         let size = panel.frame.size
-        let origin = NSPoint(x: bottomCenter.x - size.width / 2, y: bottomCenter.y)
+        let origin = NSPoint(x: bottomCenter.x - size.width / 2, y: bottomCenter.y - footInset)
         panel.setFrameOrigin(origin)
     }
 
     var bottomCenter: NSPoint {
         let f = panel.frame
-        return NSPoint(x: f.midX, y: f.minY)
+        return NSPoint(x: f.midX, y: f.minY + footInset)
     }
 
     var characterCenterOnScreen: NSPoint {

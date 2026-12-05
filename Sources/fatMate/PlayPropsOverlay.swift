@@ -55,6 +55,24 @@ struct BallProp {
     var alpha: CGFloat = 0
 }
 
+struct SoapBubbleProp {
+    var position: CGPoint
+    var velocity: CGVector
+    var radius: CGFloat
+    var phase: CGFloat = 0        // 虹色きらめき＆ゆらぎ用
+    var wobble: CGFloat = 0       // ぷるぷる変形
+    var alpha: CGFloat = 1.0
+    var isRideable: Bool = false  // メインの乗れるシャボン玉かどうか
+}
+
+struct BubblePopSpark {
+    var position: CGPoint
+    var velocity: CGVector
+    var radius: CGFloat
+    var hue: CGFloat
+    var life: CGFloat             // 1.0 -> 0.0
+}
+
 private final class PlayPropsCanvasView: NSView {
     var vines: [VineProp] = []
     var stairs: StairsProp?
@@ -253,10 +271,137 @@ private final class PlayPropsCanvasView: NSView {
     }
 }
 
+/// キャラの前面に重ねて「シャボン玉越しに見えている感」を演出する専用キャンバス
+private final class ForegroundBubbleCanvasView: NSView {
+    var bubbles: [SoapBubbleProp] = []
+    var sparks: [BubblePopSpark] = []
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.clear(bounds)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+
+        for b in bubbles where b.alpha > 0.01 && b.radius > 1.5 {
+            drawSoapBubble(b, in: ctx)
+        }
+        for sp in sparks where sp.life > 0.01 {
+            drawSpark(sp, in: ctx)
+        }
+    }
+
+    private func drawSoapBubble(_ b: SoapBubbleProp, in ctx: CGContext) {
+        let p = convertFromScreen(b.position)
+        let r = b.radius
+        let cs = CGColorSpaceCreateDeviceRGB()
+
+        // ぷるぷる揺れる楕円スケール
+        let sx = 1.0 + sin(b.phase * 2.4) * 0.035 * (1.0 + b.wobble)
+        let sy = 1.0 - sin(b.phase * 2.4) * 0.035 * (1.0 + b.wobble)
+
+        ctx.saveGState()
+        ctx.setAlpha(b.alpha)
+        ctx.translateBy(x: p.x, y: p.y)
+        ctx.scaleBy(x: sx, y: sy)
+
+        let circleRect = CGRect(x: -r, y: -r, width: r * 2, height: r * 2)
+
+        // 1. 中心はほぼ透明（シャボン玉越しにキャラや背景が透ける）、縁に向かって淡い虹色膜
+        ctx.saveGState()
+        ctx.addEllipse(in: circleRect)
+        ctx.clip()
+
+        let shift = (sin(b.phase) * 0.5 + 0.5) * 0.12
+        let rimColors = [
+            NSColor(srgbRed: 0.96, green: 0.99, blue: 1.0, alpha: 0.05).cgColor,
+            NSColor(srgbRed: 0.72, green: 0.93, blue: 1.0, alpha: 0.12).cgColor,
+            NSColor(srgbRed: 0.98, green: 0.76, blue: 0.94, alpha: 0.24).cgColor,
+            NSColor(srgbRed: 0.70, green: 0.98, blue: 0.88, alpha: 0.34).cgColor
+        ] as CFArray
+        if let grad = CGGradient(colorsSpace: cs, colors: rimColors, locations: [0.0, 0.58 - shift, 0.84, 1.0]) {
+            ctx.drawRadialGradient(
+                grad,
+                startCenter: CGPoint(x: -r * 0.16, y: r * 0.16),
+                startRadius: 0,
+                endCenter: .zero,
+                endRadius: r,
+                options: []
+            )
+        }
+
+        // 2. 上側と下側に薄い虹色の反射バンド（シャボン玉の薄膜干渉っぽさ）
+        let topArc = CGMutablePath()
+        topArc.addArc(center: .zero, radius: r * 0.88, startAngle: .pi * 0.20, endAngle: .pi * 0.82, clockwise: false)
+        ctx.setStrokeColor(NSColor(srgbRed: 0.65, green: 0.95, blue: 1.0, alpha: 0.42).cgColor)
+        ctx.setLineWidth(max(2.0, r * 0.08))
+        ctx.addPath(topArc)
+        ctx.strokePath()
+
+        let botArc = CGMutablePath()
+        botArc.addArc(center: .zero, radius: r * 0.86, startAngle: -.pi * 0.75, endAngle: -.pi * 0.20, clockwise: false)
+        ctx.setStrokeColor(NSColor(srgbRed: 1.0, green: 0.75, blue: 0.90, alpha: 0.36).cgColor)
+        ctx.setLineWidth(max(1.8, r * 0.07))
+        ctx.addPath(botArc)
+        ctx.strokePath()
+
+        // 3. 左上のプルッとした白いハイライト（メイン＆小ドット）
+        ctx.saveGState()
+        ctx.translateBy(x: -r * 0.38, y: r * 0.38)
+        ctx.rotate(by: .pi * 0.22)
+        ctx.setFillColor(NSColor(white: 1.0, alpha: 0.76).cgColor)
+        ctx.fillEllipse(in: CGRect(x: -r * 0.20, y: -r * 0.10, width: r * 0.40, height: r * 0.20))
+        ctx.restoreGState()
+
+        ctx.setFillColor(NSColor(white: 1.0, alpha: 0.65).cgColor)
+        let dotR = max(1.6, r * 0.065)
+        ctx.fillEllipse(in: CGRect(x: -r * 0.16 - dotR, y: r * 0.58 - dotR, width: dotR * 2, height: dotR * 2))
+
+        // 4. 右下のやわらかい反射ハイライト
+        ctx.saveGState()
+        ctx.translateBy(x: r * 0.42, y: -r * 0.40)
+        ctx.rotate(by: .pi * 0.22)
+        ctx.setFillColor(NSColor(srgbRed: 0.95, green: 1.0, blue: 0.85, alpha: 0.35).cgColor)
+        ctx.fillEllipse(in: CGRect(x: -r * 0.14, y: -r * 0.06, width: r * 0.28, height: r * 0.12))
+        ctx.restoreGState()
+
+        ctx.restoreGState() // end clip
+
+        // 5. シャボン玉の繊細な外周リム
+        ctx.setStrokeColor(NSColor(white: 1.0, alpha: 0.62).cgColor)
+        ctx.setLineWidth(max(1.2, r * 0.028))
+        ctx.strokeEllipse(in: circleRect)
+
+        ctx.restoreGState()
+    }
+
+    private func drawSpark(_ sp: BubblePopSpark, in ctx: CGContext) {
+        let p = convertFromScreen(sp.position)
+        let r = sp.radius * (0.4 + 0.6 * sp.life)
+        let color = NSColor(calibratedHue: sp.hue, saturation: 0.45, brightness: 1.0, alpha: sp.life * 0.85)
+        ctx.saveGState()
+        ctx.setFillColor(color.cgColor)
+        ctx.fillEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
+        ctx.setStrokeColor(NSColor(white: 1.0, alpha: sp.life * 0.9).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.strokeEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
+        ctx.restoreGState()
+    }
+
+    private func convertFromScreen(_ screenPt: CGPoint) -> CGPoint {
+        guard let win = window else { return screenPt }
+        return CGPoint(x: screenPt.x - win.frame.minX, y: screenPt.y - win.frame.minY)
+    }
+}
+
 final class PlayPropsOverlayController {
     private let panel: CharacterPanel
     private let canvas: PlayPropsCanvasView
     private var isShown = false
+
+    // シャボン玉などキャラの手前に重ねる前景パネル
+    private let fgPanel: CharacterPanel
+    private let fgCanvas: ForegroundBubbleCanvasView
+    private var isFgShown = false
 
     init() {
         let screenFrame = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -276,6 +421,23 @@ final class PlayPropsOverlayController {
         canvas = PlayPropsCanvasView(frame: NSRect(origin: .zero, size: screenFrame.size))
         canvas.autoresizingMask = [.width, .height]
         panel.contentView = canvas
+
+        fgPanel = CharacterPanel(
+            contentRect: screenFrame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        fgPanel.isOpaque = false
+        fgPanel.backgroundColor = .clear
+        fgPanel.hasShadow = false
+        fgPanel.ignoresMouseEvents = true
+        fgPanel.level = .floating
+        fgPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+
+        fgCanvas = ForegroundBubbleCanvasView(frame: NSRect(origin: .zero, size: screenFrame.size))
+        fgCanvas.autoresizingMask = [.width, .height]
+        fgPanel.contentView = fgCanvas
     }
 
     func update(
@@ -284,36 +446,73 @@ final class PlayPropsOverlayController {
         vines: [VineProp],
         stairs: StairsProp?,
         trampoline: TrampolineProp?,
-        ball: BallProp?
+        ball: BallProp?,
+        bubbles: [SoapBubbleProp] = [],
+        sparks: [BubblePopSpark] = []
     ) {
-        let hasAnything = !vines.isEmpty || stairs != nil || trampoline != nil || ball != nil
-        if !hasAnything {
-            hide()
-            return
+        let hasBack = !vines.isEmpty || stairs != nil || trampoline != nil || ball != nil
+        if !hasBack {
+            if isShown {
+                isShown = false
+                canvas.vines = []
+                canvas.stairs = nil
+                canvas.trampoline = nil
+                canvas.ball = nil
+                panel.orderOut(nil)
+            }
+        } else {
+            if panel.frame != screen.frame {
+                panel.setFrame(screen.frame, display: false)
+            }
+            canvas.vines = vines
+            canvas.stairs = stairs
+            canvas.trampoline = trampoline
+            canvas.ball = ball
+            canvas.needsDisplay = true
+
+            if !isShown {
+                isShown = true
+                panel.order(.below, relativeTo: belowWindowNumber)
+            }
         }
 
-        if panel.frame != screen.frame {
-            panel.setFrame(screen.frame, display: false)
-        }
-        canvas.vines = vines
-        canvas.stairs = stairs
-        canvas.trampoline = trampoline
-        canvas.ball = ball
-        canvas.needsDisplay = true
+        let hasFront = !bubbles.isEmpty || !sparks.isEmpty
+        if !hasFront {
+            if isFgShown {
+                isFgShown = false
+                fgCanvas.bubbles = []
+                fgCanvas.sparks = []
+                fgPanel.orderOut(nil)
+            }
+        } else {
+            if fgPanel.frame != screen.frame {
+                fgPanel.setFrame(screen.frame, display: false)
+            }
+            fgCanvas.bubbles = bubbles
+            fgCanvas.sparks = sparks
+            fgCanvas.needsDisplay = true
 
-        if !isShown {
-            isShown = true
-            panel.order(.below, relativeTo: belowWindowNumber)
+            if !isFgShown {
+                isFgShown = true
+                fgPanel.order(.above, relativeTo: belowWindowNumber)
+            }
         }
     }
 
     func hide() {
-        guard isShown else { return }
-        isShown = false
-        canvas.vines = []
-        canvas.stairs = nil
-        canvas.trampoline = nil
-        canvas.ball = nil
-        panel.orderOut(nil)
+        if isShown {
+            isShown = false
+            canvas.vines = []
+            canvas.stairs = nil
+            canvas.trampoline = nil
+            canvas.ball = nil
+            panel.orderOut(nil)
+        }
+        if isFgShown {
+            isFgShown = false
+            fgCanvas.bubbles = []
+            fgCanvas.sparks = []
+            fgPanel.orderOut(nil)
+        }
     }
 }
